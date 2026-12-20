@@ -156,7 +156,25 @@ async function discoverCandidateModels(apiKey) {
   };
 }
 
-function buildGenerateContentBody(role, message, model, includeThinkingConfig) {
+function sanitizeHistory(rawHistory) {
+  if (!Array.isArray(rawHistory)) return [];
+  return rawHistory
+    .slice(-10)
+    .filter(
+      (turn) =>
+        turn &&
+        (turn.role === 'user' || turn.role === 'model') &&
+        typeof turn.text === 'string' &&
+        turn.text.trim().length > 0 &&
+        turn.text.length <= 2000
+    )
+    .map((turn) => ({
+      role: turn.role,
+      parts: [{ text: turn.text.trim() }],
+    }));
+}
+
+function buildGenerateContentBody(role, message, model, includeThinkingConfig, history = []) {
   const generationConfig = { maxOutputTokens: 1024 };
   if (includeThinkingConfig && /^gemini-[34]/i.test(model)) {
     generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
@@ -167,13 +185,15 @@ function buildGenerateContentBody(role, message, model, includeThinkingConfig) {
       parts: [
         {
           text:
-            'You are the ' +
+            'You are strictly the ' +
             role +
-            ' in a fictional flood preparedness training exercise. Stay in character, give concise responses, do not present this as real emergency advice.',
+            ' in a fictional flood preparedness training exercise. Always respond solely in character as the ' +
+            role +
+            ' and never adopt another character\'s role. Give concise responses, and do not present this as real emergency advice.',
         },
       ],
     },
-    contents: [{ role: 'user', parts: [{ text: message }] }],
+    contents: [...history, { role: 'user', parts: [{ text: message }] }],
     generationConfig,
   };
 }
@@ -211,7 +231,7 @@ async function handler(req, res) {
     return res.status(400).json({ error: 'Invalid JSON' });
   }
 
-  const { message, role } = body || {};
+  const { message, role, history: rawHistory } = body || {};
   const trimmedMessage = typeof message === 'string' ? message.trim() : '';
   if (
     !trimmedMessage ||
@@ -220,6 +240,7 @@ async function handler(req, res) {
   ) {
     return res.status(400).json({ error: 'Invalid input' });
   }
+  const history = sanitizeHistory(rawHistory);
 
   const apiKey = typeof process.env.GEMINI_API_KEY === 'string' ? process.env.GEMINI_API_KEY.trim() : '';
   if (!apiKey) {
@@ -237,9 +258,7 @@ async function handler(req, res) {
     const discovery = await discoverCandidateModels(apiKey);
     if (discovery.authErrorStatus) {
       return res.status(502).json({
-        error: 'AI service authentication error',
-        providerStatus: discovery.authErrorStatus,
-        stage,
+        error: 'AI service unavailable',
       });
     }
 
@@ -269,7 +288,7 @@ async function handler(req, res) {
                 'x-goog-api-key': apiKey,
               },
               body: JSON.stringify(
-                buildGenerateContentBody(role, trimmedMessage, model, includeThinkingConfig)
+                buildGenerateContentBody(role, trimmedMessage, model, includeThinkingConfig, history)
               ),
             },
             timeoutMs
@@ -300,10 +319,10 @@ async function handler(req, res) {
               'Finish reason:',
               data?.candidates?.[0]?.finishReason || 'unknown'
             );
-            return res.status(502).json({ error: 'AI returned no response', model });
+            return res.status(502).json({ error: 'AI returned no response' });
           }
 
-          return res.status(200).json({ reply });
+          return res.status(200).json({ reply, role });
         }
 
         const errorBody = await upstream.text();
@@ -323,9 +342,7 @@ async function handler(req, res) {
 
         if (upstream.status === 401 || upstream.status === 403) {
           return res.status(502).json({
-            error: 'AI service authentication error',
-            providerStatus: upstream.status,
-            model,
+            error: 'AI service unavailable',
           });
         }
 
@@ -337,8 +354,6 @@ async function handler(req, res) {
 
         return res.status(502).json({
           error: 'AI unavailable',
-          providerStatus: upstream.status,
-          model,
         });
       }
 
@@ -349,24 +364,18 @@ async function handler(req, res) {
 
     if (timedOut) {
       return res.status(504).json({
-        error: 'AI request timed out',
-        stage,
-        model: currentModel,
+        error: 'AI request timed out. Please try again.',
       });
     }
 
     if (lastStatus === 429) {
       return res.status(429).json({
         error: 'AI is temporarily rate-limited. Please try again shortly.',
-        providerStatus: 429,
-        model: currentModel,
       });
     }
 
     return res.status(502).json({
-      error: lastStatus === 404 ? 'AI model unavailable' : 'AI unavailable',
-      providerStatus: lastStatus,
-      model: currentModel,
+      error: 'AI unavailable',
     });
   } catch (error) {
     const isTimeout = error?.name === 'AbortError';
@@ -375,9 +384,7 @@ async function handler(req, res) {
       sanitizeErrorText(error?.message || 'Unknown server error', apiKey)
     );
     return res.status(isTimeout ? 504 : 502).json({
-      error: isTimeout ? 'AI request timed out' : 'AI unavailable',
-      stage,
-      model: currentModel,
+      error: isTimeout ? 'AI request timed out. Please try again.' : 'AI unavailable',
     });
   }
 }
@@ -390,4 +397,5 @@ module.exports._internal = {
   extractReplyText,
   rankModels,
   sanitizeErrorText,
+  sanitizeHistory,
 };

@@ -1,1 +1,121 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ECHO — The Human Simulator</title><style>*{box-sizing:border-box}body{background:#10171c;color:#e8eee9;font:16px system-ui;margin:0}main{max-width:850px;margin:auto;padding:40px 24px}h1{font-size:clamp(40px,9vw,90px);letter-spacing:-.07em;margin:20px 0}small{color:#a5d8ba;letter-spacing:.15em}section{background:#1b292e;border:1px solid #41534e;border-radius:18px;padding:24px;margin:24px 0}button,select,input{font:inherit;padding:12px;border-radius:8px;border:1px solid #60776b}button{background:#b4e2c4;color:#10251a;cursor:pointer}input{width:100%;margin:12px 0;background:#10171c;color:white}#log{white-space:pre-wrap;min-height:100px;line-height:1.6}</style><main><small>VOICE-FIRST TRAINING / SIMULATION 01</small><h1>ECHO.</h1><p>Every conversation changes the world.</p><section><small>FICTIONAL EXERCISE</small><h2>Rising waters</h2><p>A flood warning has reached a fictional town. Speak with three characters to understand the situation and practice communication.</p><label>Character <select id="role"><option>Civilian</option><option>Coordinator</option><option>Witness</option></select></label><div id="log" aria-live="polite"></div><input id="msg" maxlength="1000" placeholder="What would you say?" aria-label="Your message"><button id="send">Send message</button> <button id="mic">Speak</button><p id="status" role="status"></p></section><small>TRAINING ONLY · NOT AN EMERGENCY SERVICE</small></main><script>const el=id=>document.getElementById(id);el('send').onclick=async()=>{const message=el('msg').value.trim(),role=el('role').value;if(!message)return;el('send').disabled=true;el('status').textContent='Connecting…';try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message,role})});const d=await r.json();if(!r.ok)throw Error(d.error);el('log').textContent+='You: '+message+'\n'+role+': '+d.reply+'\n\n';el('msg').value='';if('speechSynthesis'in window)speechSynthesis.speak(new SpeechSynthesisUtterance(d.reply));el('status').textContent='';}catch(e){el('status').textContent=e.message;}finally{el('send').disabled=false;}};el('mic').onclick=()=>{const R=window.SpeechRecognition||window.webkitSpeechRecognition;if(!R){el('status').textContent='Voice input unavailable; type instead.';return;}const r=new R();r.onresult=e=>el('msg').value=e.results[0][0].transcript;r.onerror=()=>el('status').textContent='Microphone unavailable';r.start();};</script></html>
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ECHO — The Human Simulator</title><style>*{box-sizing:border-box}body{background:#10171c;color:#e8eee9;font:16px system-ui;margin:0}main{max-width:850px;margin:auto;padding:40px 24px}h1{font-size:clamp(40px,9vw,90px);letter-spacing:-.07em;margin:20px 0}small{color:#a5d8ba;letter-spacing:.15em}section{background:#1b292e;border:1px solid #41534e;border-radius:18px;padding:24px;margin:24px 0}button,select,input{font:inherit;padding:12px;border-radius:8px;border:1px solid #60776b}button{background:#b4e2c4;color:#10251a;cursor:pointer}button:disabled{opacity:.6;cursor:not-allowed}input{width:100%;margin:12px 0;background:#10171c;color:white}#log{white-space:pre-wrap;min-height:100px;line-height:1.6}</style><main><small>VOICE-FIRST TRAINING / SIMULATION 01</small><h1>ECHO.</h1><p>Every conversation changes the world.</p><section><small>FICTIONAL EXERCISE</small><h2>Rising waters</h2><p>A flood warning has reached a fictional town. Speak with three characters to understand the situation and practice communication.</p><label>Character <select id="role"><option>Civilian</option><option>Coordinator</option><option>Witness</option></select></label><div id="log" aria-live="polite"></div><input id="msg" maxlength="1000" placeholder="What would you say?" aria-label="Your message"><button id="send">Send message</button> <button id="mic">Speak</button><p id="status" role="status"></p></section><small>TRAINING ONLY · NOT AN EMERGENCY SERVICE</small></main><script>
+(() => {
+  if (window.__echoInitialized) return;
+  window.__echoInitialized = true;
+
+  const el = (id) => document.getElementById(id);
+  const ALLOWED_ROLES = ['Civilian', 'Coordinator', 'Witness'];
+  const historyByRole = { Civilian: [], Coordinator: [], Witness: [] };
+  let isSending = false;
+  let activeRecognition = null;
+
+  async function sendMessage() {
+    if (isSending) return;
+    const msgEl = el('msg');
+    const roleEl = el('role');
+    const sendEl = el('send');
+    const statusEl = el('status');
+    const logEl = el('log');
+
+    const message = msgEl.value.trim();
+    const role = roleEl.value;
+    if (!message || !ALLOWED_ROLES.includes(role)) return;
+
+    isSending = true;
+    sendEl.disabled = true;
+    roleEl.disabled = true;
+    statusEl.textContent = 'Connecting…';
+
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message,
+          role,
+          history: historyByRole[role].slice(-10),
+        }),
+      });
+
+      let data = {};
+      try {
+        data = await response.json();
+      } catch {
+        // Non-JSON upstream/proxy response; handled below.
+      }
+
+      if (!response.ok) {
+        throw new Error(data.error || `Request failed (HTTP ${response.status})`);
+      }
+      if (typeof data.reply !== 'string' || !data.reply.trim()) {
+        throw new Error('AI returned no response');
+      }
+
+      const responder = ALLOWED_ROLES.includes(data.role) ? data.role : role;
+      const reply = data.reply.trim();
+
+      historyByRole[responder].push(
+        { role: 'user', text: message },
+        { role: 'model', text: reply }
+      );
+      if (historyByRole[responder].length > 10) {
+        historyByRole[responder] = historyByRole[responder].slice(-10);
+      }
+
+      logEl.textContent += 'You: ' + message + '\n' + responder + ': ' + reply + '\n\n';
+      msgEl.value = '';
+      statusEl.textContent = '';
+
+      if ('speechSynthesis' in window) {
+        speechSynthesis.cancel();
+        speechSynthesis.speak(new SpeechSynthesisUtterance(reply));
+      }
+    } catch (err) {
+      statusEl.textContent = err?.message || 'Unable to reach AI service.';
+    } finally {
+      isSending = false;
+      sendEl.disabled = false;
+      roleEl.disabled = false;
+    }
+  }
+
+  function startVoiceInput() {
+    const statusEl = el('status');
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      statusEl.textContent = 'Voice input unavailable; type instead.';
+      return;
+    }
+    if (activeRecognition) return;
+    const recognition = new SpeechRecognition();
+    activeRecognition = recognition;
+    recognition.onresult = (e) => {
+      el('msg').value = e.results[0][0].transcript;
+    };
+    recognition.onerror = () => {
+      statusEl.textContent = 'Microphone unavailable';
+    };
+    recognition.onend = () => {
+      if (activeRecognition === recognition) activeRecognition = null;
+    };
+    try {
+      recognition.start();
+    } catch {
+      activeRecognition = null;
+      statusEl.textContent = 'Microphone unavailable';
+    }
+  }
+
+  el('send').onclick = sendMessage;
+  el('mic').onclick = startVoiceInput;
+  el('msg').onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  };
+  el('role').onchange = () => {
+    if (!isSending) el('status').textContent = '';
+  };
+})();
+</script></html>
