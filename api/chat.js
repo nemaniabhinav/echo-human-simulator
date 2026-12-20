@@ -1,66 +1,324 @@
-module.exports = async function (req, res) {
-  if (req.method !== 'POST') return res.status(405).end();
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const ALLOWED_ROLES = ['Civilian', 'Coordinator', 'Witness'];
+const PREFERRED_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-4-argon',
+  'gemini-3.1-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-3.1-pro-preview',
+  'gemini-2.5-flash-lite',
+];
+const EXCLUDED_MODEL_RE = /(?:^|[-/])(tts|image|transcribe|live|omni|embedding|aqa|bisect|robotics|genie|lyria|veo|imagen|decision)(?:$|[-/])/i;
+const LEGACY_UNSUPPORTED_RE = /^gemini-(?:1\.|2\.0|2\.5-(?:flash|pro)(?:$|-preview))/i;
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 15000;
+const DISCOVERY_TIMEOUT_MS = 4000;
+const MAX_MODEL_ATTEMPTS = 3;
 
-  const { message, role } = req.body || {};
+let cachedModels = null;
+
+function clearModelCache() {
+  cachedModels = null;
+}
+
+function sanitizeErrorText(text, apiKey) {
+  let sanitized = typeof text === 'string' ? text : '';
+  if (apiKey) {
+    sanitized = sanitized.split(apiKey).join('[REDACTED]');
+  }
+  sanitized = sanitized.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]');
+  return sanitized.slice(0, 1000);
+}
+
+function extractProviderErrorMessage(rawBody, apiKey) {
+  const sanitized = sanitizeErrorText(rawBody, apiKey);
+  try {
+    const parsed = JSON.parse(sanitized);
+    const msg = parsed?.error?.message;
+    const status = parsed?.error?.status;
+    if (msg && status) return `${status}: ${msg}`;
+    if (msg) return msg;
+  } catch {
+    // Non-JSON upstream error body; fall back to sanitized text.
+  }
+  return sanitized;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function rankModels(modelIds) {
+  const unique = [...new Set(modelIds)];
+  const preferredOrder = new Map(PREFERRED_MODELS.map((id, idx) => [id, idx]));
+
+  return unique.sort((a, b) => {
+    const rankA = preferredOrder.has(a) ? preferredOrder.get(a) : Number.MAX_SAFE_INTEGER;
+    const rankB = preferredOrder.has(b) ? preferredOrder.get(b) : Number.MAX_SAFE_INTEGER;
+    if (rankA !== rankB) return rankA - rankB;
+
+    const gen4A = a.startsWith('gemini-4-') ? 0 : a.startsWith('gemini-3') ? 1 : 2;
+    const gen4B = b.startsWith('gemini-4-') ? 0 : b.startsWith('gemini-3') ? 1 : 2;
+    if (gen4A !== gen4B) return gen4A - gen4B;
+
+    return a.localeCompare(b);
+  });
+}
+
+async function discoverCandidateModels(apiKey) {
+  if (cachedModels && Date.now() < cachedModels.expiresAt) {
+    return { models: cachedModels.models, authErrorStatus: null };
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      `${GEMINI_API_BASE}/models?pageSize=100`,
+      {
+        method: 'GET',
+        headers: { 'x-goog-api-key': apiKey },
+      },
+      DISCOVERY_TIMEOUT_MS
+    );
+
+    if (!res.ok) {
+      const bodyText = await res.text();
+      const details = extractProviderErrorMessage(bodyText, apiKey);
+      console.error(`[ECHO] Model discovery returned HTTP ${res.status}: ${details}`);
+      if (res.status === 401 || res.status === 403) {
+        return { models: [], authErrorStatus: res.status };
+      }
+      return { models: PREFERRED_MODELS.slice(0, MAX_MODEL_ATTEMPTS), authErrorStatus: null };
+    }
+
+    const data = await res.json();
+    const eligible = (Array.isArray(data?.models) ? data.models : [])
+      .filter(
+        (m) =>
+          Array.isArray(m?.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent')
+      )
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter(
+        (id) =>
+          id &&
+          /^gemini-/i.test(id) &&
+          !EXCLUDED_MODEL_RE.test(id) &&
+          !LEGACY_UNSUPPORTED_RE.test(id)
+      );
+
+    const ranked = rankModels(eligible);
+    if (ranked.length > 0) {
+      cachedModels = { models: ranked, expiresAt: Date.now() + MODEL_CACHE_TTL_MS };
+      return { models: ranked, authErrorStatus: null };
+    }
+
+    console.warn('[ECHO] Model discovery found no matching Gemini text models; using defaults.');
+  } catch (err) {
+    console.warn('[ECHO] Model discovery failed:', sanitizeErrorText(err?.message || 'Unknown error', apiKey));
+  }
+
+  return { models: PREFERRED_MODELS.slice(0, MAX_MODEL_ATTEMPTS), authErrorStatus: null };
+}
+
+function buildGenerateContentBody(role, message, model, includeThinkingConfig) {
+  const generationConfig = { maxOutputTokens: 1024 };
+  if (includeThinkingConfig && /^gemini-[34]/i.test(model)) {
+    generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+  }
+
+  return {
+    systemInstruction: {
+      parts: [
+        {
+          text:
+            'You are the ' +
+            role +
+            ' in a fictional flood preparedness training exercise. Stay in character, give concise responses, do not present this as real emergency advice.',
+        },
+      ],
+    },
+    contents: [{ role: 'user', parts: [{ text: message }] }],
+    generationConfig,
+  };
+}
+
+function extractReplyText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .filter((part) => !part?.thought && typeof part?.text === 'string')
+    .map((part) => part.text)
+    .join(' ')
+    .trim();
+}
+
+function parseRequestBody(rawBody) {
+  if (rawBody == null) return {};
+  if (typeof rawBody === 'string') {
+    if (!rawBody.trim()) return {};
+    return JSON.parse(rawBody);
+  }
+  if (typeof rawBody === 'object') return rawBody;
+  return null;
+}
+
+async function handler(req, res) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  let body;
+  try {
+    body = parseRequestBody(req.body);
+  } catch {
+    return res.status(400).json({ error: 'Invalid JSON' });
+  }
+
+  const { message, role } = body || {};
+  const trimmedMessage = typeof message === 'string' ? message.trim() : '';
   if (
-    typeof message !== 'string' ||
+    !trimmedMessage ||
     message.length > 1000 ||
-    !['Civilian', 'Coordinator', 'Witness'].includes(role)
+    !ALLOWED_ROLES.includes(role)
   ) {
     return res.status(400).json({ error: 'Invalid input' });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = typeof process.env.GEMINI_API_KEY === 'string' ? process.env.GEMINI_API_KEY.trim() : '';
   if (!apiKey) {
     console.error('[ECHO] GEMINI_API_KEY is not configured in this deployment.');
     return res.status(503).json({ error: 'AI not configured' });
   }
 
   try {
-    const upstream = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{
-              text: 'You are the ' + role + ' in a fictional flood preparedness training exercise. Stay in character, give concise responses, do not present this as real emergency advice.',
-            }],
-          },
-          contents: [{ parts: [{ text: message }] }],
-          generationConfig: { maxOutputTokens: 300 },
-        }),
-      }
-    );
-
-    if (!upstream.ok) {
-      const errorBody = (await upstream.text()).slice(0, 1500);
-      console.error('[ECHO] Gemini API returned HTTP ' + upstream.status + ': ' + errorBody);
+    const discovery = await discoverCandidateModels(apiKey);
+    if (discovery.authErrorStatus) {
       return res.status(502).json({
-        error: 'AI unavailable',
-        providerStatus: upstream.status,
+        error: 'AI service authentication error',
+        providerStatus: discovery.authErrorStatus,
       });
     }
 
-    const data = await upstream.json();
-    const reply = data.candidates?.[0]?.content?.parts
-      ?.filter((part) => !part.thought)
-      .map((part) => part.text)
-      .filter(Boolean)
-      .join(' ');
+    const candidatesToTry = discovery.models.slice(0, MAX_MODEL_ATTEMPTS);
+    let lastStatus = 502;
 
-    if (!reply) {
-      console.error('[ECHO] Gemini returned no usable text. Finish reason:', data.candidates?.[0]?.finishReason || 'unknown');
-      return res.status(502).json({ error: 'AI returned no response' });
+    for (const model of candidatesToTry) {
+      let includeThinkingConfig = true;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const upstream = await fetchWithTimeout(
+          `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify(
+              buildGenerateContentBody(role, trimmedMessage, model, includeThinkingConfig)
+            ),
+          },
+          REQUEST_TIMEOUT_MS
+        );
+
+        if (upstream.ok) {
+          const data = await upstream.json();
+          if (data?.promptFeedback?.blockReason && !data?.candidates?.length) {
+            console.error('[ECHO] Prompt blocked by Gemini:', data.promptFeedback.blockReason);
+            return res.status(400).json({ error: 'Message could not be processed' });
+          }
+
+          const reply = extractReplyText(data);
+          if (!reply) {
+            console.error(
+              '[ECHO] Gemini returned no usable text. Model:',
+              model,
+              'Finish reason:',
+              data?.candidates?.[0]?.finishReason || 'unknown'
+            );
+            return res.status(502).json({ error: 'AI returned no response' });
+          }
+
+          return res.status(200).json({ reply });
+        }
+
+        const errorBody = await upstream.text();
+        const details = extractProviderErrorMessage(errorBody, apiKey);
+        lastStatus = upstream.status;
+        console.error(`[ECHO] Gemini API (${model}) returned HTTP ${upstream.status}: ${details}`);
+
+        if (
+          upstream.status === 400 &&
+          includeThinkingConfig &&
+          /thinking/i.test(details)
+        ) {
+          includeThinkingConfig = false;
+          continue;
+        }
+
+        if (upstream.status === 401 || upstream.status === 403) {
+          return res.status(502).json({
+            error: 'AI service authentication error',
+            providerStatus: upstream.status,
+          });
+        }
+
+        if (upstream.status === 404) {
+          clearModelCache();
+          break;
+        }
+
+        if (upstream.status === 429) {
+          break;
+        }
+
+        return res.status(502).json({
+          error: 'AI unavailable',
+          providerStatus: upstream.status,
+        });
+      }
     }
 
-    return res.status(200).json({ reply });
+    if (lastStatus === 429) {
+      return res.status(429).json({
+        error: 'AI is temporarily rate-limited. Please try again shortly.',
+        providerStatus: 429,
+      });
+    }
+
+    return res.status(502).json({
+      error: lastStatus === 404 ? 'AI model unavailable' : 'AI unavailable',
+      providerStatus: lastStatus,
+    });
   } catch (error) {
-    console.error('[ECHO] Gemini request failed:', error?.message || 'Unknown server error');
-    return res.status(502).json({ error: 'AI unavailable' });
+    const isTimeout = error?.name === 'AbortError';
+    console.error(
+      '[ECHO] Gemini request failed:',
+      sanitizeErrorText(error?.message || 'Unknown server error', apiKey)
+    );
+    return res.status(isTimeout ? 504 : 502).json({
+      error: isTimeout ? 'AI request timed out' : 'AI unavailable',
+    });
   }
+}
+
+module.exports = handler;
+module.exports._internal = {
+  clearModelCache,
+  discoverCandidateModels,
+  extractReplyText,
+  rankModels,
+  sanitizeErrorText,
 };
