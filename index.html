@@ -5,9 +5,32 @@
 
   const el = (id) => document.getElementById(id);
   const ALLOWED_ROLES = ['Civilian', 'Coordinator', 'Witness'];
-  const historyByRole = { Civilian: [], Coordinator: [], Witness: [] };
+  const MAX_HISTORY_TURNS = 12;
+  const CLIENT_TIMEOUT_MS = 15000;
+  const conversationHistory = [];
   let isSending = false;
   let activeRecognition = null;
+
+  function resetIdleControls() {
+    if (isSending) return;
+    el('send').disabled = false;
+    el('role').disabled = false;
+  }
+
+  function renderLog() {
+    const logEl = el('log');
+    logEl.textContent = conversationHistory
+      .map((turn) => {
+        if (turn.role === 'user') return 'You: ' + turn.text;
+        return turn.speaker + ': ' + turn.text;
+      })
+      .reduce((blocks, line, idx) => {
+        if (idx % 2 === 0) blocks.push(line);
+        else blocks[blocks.length - 1] += '\n' + line + '\n\n';
+        return blocks;
+      }, [])
+      .join('');
+  }
 
   async function sendMessage() {
     if (isSending) return;
@@ -15,27 +38,34 @@
     const roleEl = el('role');
     const sendEl = el('send');
     const statusEl = el('status');
-    const logEl = el('log');
 
     const message = msgEl.value.trim();
-    const role = roleEl.value;
-    if (!message || !ALLOWED_ROLES.includes(role)) return;
+    const selectedRole = roleEl.value;
+    if (!message || !ALLOWED_ROLES.includes(selectedRole)) return;
 
     isSending = true;
     sendEl.disabled = true;
     roleEl.disabled = true;
     statusEl.textContent = 'Connecting…';
 
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeoutId = controller
+      ? setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS)
+      : null;
+
     try {
-      const response = await fetch('/api/chat', {
+      const fetchOptions = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message,
-          role,
-          history: historyByRole[role].slice(-10),
+          role: selectedRole,
+          history: conversationHistory.slice(-MAX_HISTORY_TURNS),
         }),
-      });
+      };
+      if (controller) fetchOptions.signal = controller.signal;
+
+      const response = await fetch('/api/chat', fetchOptions);
 
       let data = {};
       try {
@@ -50,19 +80,17 @@
       if (typeof data.reply !== 'string' || !data.reply.trim()) {
         throw new Error('AI returned no response');
       }
-
-      const responder = ALLOWED_ROLES.includes(data.role) ? data.role : role;
-      const reply = data.reply.trim();
-
-      historyByRole[responder].push(
-        { role: 'user', text: message },
-        { role: 'model', text: reply }
-      );
-      if (historyByRole[responder].length > 10) {
-        historyByRole[responder] = historyByRole[responder].slice(-10);
+      if (data.role && data.role !== selectedRole) {
+        throw new Error('Character mismatch in response');
       }
 
-      logEl.textContent += 'You: ' + message + '\n' + responder + ': ' + reply + '\n\n';
+      const reply = data.reply.trim();
+      conversationHistory.push(
+        { role: 'user', text: message },
+        { role: 'model', speaker: selectedRole, text: reply }
+      );
+
+      renderLog();
       msgEl.value = '';
       statusEl.textContent = '';
 
@@ -71,8 +99,13 @@
         speechSynthesis.speak(new SpeechSynthesisUtterance(reply));
       }
     } catch (err) {
-      statusEl.textContent = err?.message || 'Unable to reach AI service.';
+      if (err && err.name === 'AbortError') {
+        statusEl.textContent = 'AI request timed out. Please try again.';
+      } else {
+        statusEl.textContent = err?.message || 'Unable to reach AI service.';
+      }
     } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
       isSending = false;
       sendEl.disabled = false;
       roleEl.disabled = false;
@@ -93,6 +126,7 @@
       el('msg').value = e.results[0][0].transcript;
     };
     recognition.onerror = () => {
+      if (activeRecognition === recognition) activeRecognition = null;
       statusEl.textContent = 'Microphone unavailable';
     };
     recognition.onend = () => {
@@ -117,5 +151,13 @@
   el('role').onchange = () => {
     if (!isSending) el('status').textContent = '';
   };
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pageshow', () => {
+      activeRecognition = null;
+      resetIdleControls();
+      if (!isSending) el('status').textContent = '';
+    });
+  }
+  resetIdleControls();
 })();
 </script></html>
