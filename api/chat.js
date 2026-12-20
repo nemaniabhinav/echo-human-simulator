@@ -13,18 +13,28 @@ const PREFERRED_MODELS = [
   'gemini-3.1-pro-preview',
   'gemini-2.5-flash-lite',
 ];
-const EXCLUDED_MODEL_RE = /(?:^|[-/])(tts|image|transcribe|live|omni|embedding|aqa|bisect|robotics|genie|lyria|veo|imagen|decision)(?:$|[-/])/i;
+const EXCLUDED_MODEL_RE = /(?:^|[-/])(tts|image|transcribe|live|omni|embedding|aqa|bisect|robotics|genie|lyria|veo|imagen|decision|nano-banana)(?:$|[-/])/i;
 const LEGACY_UNSUPPORTED_RE = /^gemini-(?:1\.|2\.0|2\.5-(?:flash|pro)(?:$|-preview))/i;
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
-const DISCOVERY_TIMEOUT_MS = 2500;
-const REQUEST_TIMEOUT_MS = 6000;
-const TOTAL_BUDGET_MS = 8500;
-const MAX_MODEL_ATTEMPTS = 3;
+const DISCOVERY_TIMEOUT_MS = 2000;
+const REQUEST_TIMEOUT_MS = 4500;
+const TOTAL_BUDGET_MS = 9200;
+const MAX_MODEL_ATTEMPTS = 4;
+const RETRYABLE_UPSTREAM_STATUSES = new Set([404, 429, 500, 502, 503, 504]);
 
 let cachedModels = null;
 
 function clearModelCache() {
   cachedModels = null;
+}
+
+function demoteModelInCache(modelId) {
+  if (!cachedModels || !Array.isArray(cachedModels.models)) return;
+  const idx = cachedModels.models.indexOf(modelId);
+  if (idx !== -1 && cachedModels.models.length > 1) {
+    cachedModels.models.splice(idx, 1);
+    cachedModels.models.push(modelId);
+  }
 }
 
 function sanitizeErrorText(text, apiKey) {
@@ -79,7 +89,7 @@ function rankModels(modelIds) {
 
 async function discoverCandidateModels(apiKey) {
   if (cachedModels && Date.now() < cachedModels.expiresAt) {
-    return { models: cachedModels.models, authErrorStatus: null, discovered: true };
+    return { models: cachedModels.models.slice(), authErrorStatus: null, discovered: true };
   }
 
   try {
@@ -124,14 +134,19 @@ async function discoverCandidateModels(apiKey) {
 
     const ranked = rankModels(eligible);
     if (ranked.length > 0) {
-      console.info(`[ECHO] Discovered ${ranked.length} generateContent models; top: ${ranked.slice(0, 5).join(', ')}`);
+      console.info(
+        `[ECHO] Discovered ${ranked.length} generateContent models; top: ${ranked.slice(0, 5).join(', ')}`
+      );
       cachedModels = { models: ranked, expiresAt: Date.now() + MODEL_CACHE_TTL_MS };
-      return { models: ranked, authErrorStatus: null, discovered: true };
+      return { models: ranked.slice(), authErrorStatus: null, discovered: true };
     }
 
     console.warn('[ECHO] Model discovery found no matching Gemini text models; using defaults.');
   } catch (err) {
-    console.warn('[ECHO] Model discovery failed:', sanitizeErrorText(err?.message || 'Unknown error', apiKey));
+    console.warn(
+      '[ECHO] Model discovery failed:',
+      sanitizeErrorText(err?.message || 'Unknown error', apiKey)
+    );
   }
 
   return {
@@ -215,6 +230,8 @@ async function handler(req, res) {
   const startedAt = Date.now();
   let stage = 'discovery';
   let currentModel = null;
+  let lastStatus = 502;
+  let timedOut = false;
 
   try {
     const discovery = await discoverCandidateModels(apiKey);
@@ -227,7 +244,6 @@ async function handler(req, res) {
     }
 
     const candidatesToTry = discovery.models.slice(0, MAX_MODEL_ATTEMPTS);
-    let lastStatus = 502;
     stage = 'generate';
 
     for (const model of candidatesToTry) {
@@ -237,29 +253,37 @@ async function handler(req, res) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const remainingMs = TOTAL_BUDGET_MS - (Date.now() - startedAt);
         if (remainingMs < 1000) {
-          return res.status(504).json({
-            error: 'AI request timed out',
-            stage,
-            model: currentModel,
-            discovered: discovery.discovered,
-          });
+          timedOut = true;
+          break;
         }
 
         const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, remainingMs);
-        const upstream = await fetchWithTimeout(
-          `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey,
+        let upstream;
+        try {
+          upstream = await fetchWithTimeout(
+            `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
+              body: JSON.stringify(
+                buildGenerateContentBody(role, trimmedMessage, model, includeThinkingConfig)
+              ),
             },
-            body: JSON.stringify(
-              buildGenerateContentBody(role, trimmedMessage, model, includeThinkingConfig)
-            ),
-          },
-          timeoutMs
-        );
+            timeoutMs
+          );
+        } catch (fetchErr) {
+          const isAbort = fetchErr?.name === 'AbortError';
+          console.error(
+            `[ECHO] Gemini request (${model}) ${isAbort ? 'timed out' : 'failed'}:`,
+            sanitizeErrorText(fetchErr?.message || 'Network error', apiKey)
+          );
+          if (isAbort) timedOut = true;
+          demoteModelInCache(model);
+          break;
+        }
 
         if (upstream.ok) {
           const data = await upstream.json();
@@ -285,6 +309,7 @@ async function handler(req, res) {
         const errorBody = await upstream.text();
         const details = extractProviderErrorMessage(errorBody, apiKey);
         lastStatus = upstream.status;
+        timedOut = false;
         console.error(`[ECHO] Gemini API (${model}) returned HTTP ${upstream.status}: ${details}`);
 
         if (
@@ -304,12 +329,9 @@ async function handler(req, res) {
           });
         }
 
-        if (upstream.status === 404) {
-          clearModelCache();
-          break;
-        }
-
-        if (upstream.status === 429) {
+        if (RETRYABLE_UPSTREAM_STATUSES.has(upstream.status)) {
+          if (upstream.status === 404) clearModelCache();
+          else demoteModelInCache(model);
           break;
         }
 
@@ -319,6 +341,18 @@ async function handler(req, res) {
           model,
         });
       }
+
+      if (TOTAL_BUDGET_MS - (Date.now() - startedAt) < 1000) {
+        break;
+      }
+    }
+
+    if (timedOut) {
+      return res.status(504).json({
+        error: 'AI request timed out',
+        stage,
+        model: currentModel,
+      });
     }
 
     if (lastStatus === 429) {
@@ -351,6 +385,7 @@ async function handler(req, res) {
 module.exports = handler;
 module.exports._internal = {
   clearModelCache,
+  demoteModelInCache,
   discoverCandidateModels,
   extractReplyText,
   rankModels,
